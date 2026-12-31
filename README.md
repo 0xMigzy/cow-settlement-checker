@@ -1,94 +1,96 @@
 # CoW settlement checker
 
-Saves CoW Protocol trades from Ethereum mainnet to a Postgres database, then checks each
-one against the order its owner signed: did they get at least the price they agreed to?
+This Python tool saves real CoW Protocol trades from Ethereum into PostgreSQL and checks each one against the order its owner signed.
 
-It only reads from Ethereum. It never sends transactions and needs no wallet or keys.
+## Results
 
-All commands are for PowerShell on Windows, run from this folder.
+| Result | Trades | Share | Meaning |
+|---|---:|---:|---|
+| `ok` | 9,846 | 94.0% | Passed every check |
+| `limit_ok` | 629 | 6.0% | Passed, but the exact amounts could not be recalculated |
+| `failed` | 0 | 0% | Broke at least one check |
+| `unreadable` | 0 | 0% | Signed order not found, so not checked |
+| **Total** | **10,475** | | |
 
-## Daily use
+- **Trades from:** 30 December 2026, 18:40 UTC to 31 December 2026, 14:33 UTC (blocks 26744961 to 26750885)
+- **Last run:** 31 December 2026, 14:50 UTC
 
-1. Start Ubuntu, which runs Postgres. Use a second PowerShell window and leave it open.
-   It prints nothing. Press Ctrl+C there when you have finished.
+## What `limit_ok` means
+
+A full check needs two things: the order the owner signed, and the prices the settlement used. Both are normally in the transaction's input data.
+
+For these 629 trades, the normal `settle()` call is not in that data. The tool gets the order from CoW's API instead. It does not trust the API: the order's hash must match the order ID recorded on Ethereum.
+
+The API order does not include the settlement prices. So the tool can confirm the tokens, the signed limit price and the size of the trade, but it cannot recalculate the exact amounts.
+
+**What we know**
+
+- All 629 went through one of three other contracts, and none has the normal call in its input data.
+- For 74 of them, we used outside tracing services to see the calls made while the transaction ran. Each one made a normal `settle()` call, and each trade passed the full check. This was a one-off test and is not part of this code.
+
+**What we don't know**
+
+- We have not looked inside the other 555.
+- We don't know why these contracts send their data this way.
+
+## How it works
+
+```text
+Ethereum
+   |   fetch_trades.py   reads Trade events from the settlement contract
+   v
+PostgreSQL
+   |   save_trades.py    stores them, continuing from the last saved block
+   v
+Checks
+       check_trades.py   finds each signed order, compares it, saves the result
+```
+
+For each trade, the checks ask:
+
+1. **Is this the real order?** Its hash must match the order ID.
+2. **Are the tokens right?**
+3. **Was the price at least as good as the signed limit?**
+4. **Are the amounts right?** They are recalculated from the settlement prices. For `limit_ok` trades, only the trade size and fee are checked.
+
+Amounts are kept as exact whole numbers, in each token's smallest unit. Only finalized blocks are saved.
+
+## One real trade
+
+The owner signed an order to sell 3,000 USDC for at least 1.810995 WETH. On 31 December 2026 it was filled for 1.822888 WETH, about 0.65% more than the minimum. Result: `ok`.
+
+- [See the transaction on Etherscan](https://etherscan.io/tx/0xa0cf859f8c0e48e27d734a34f83dced012a30112f8f33461ca99b2dad50eb04d#eventlog) (the `Trade` event is log 424)
+- [See the order on CoW Explorer](https://explorer.cow.fi/orders/0x79cbafbdceb21744cee3737082eb7a89d3b44324a41835be0c196d4aca41fde1715f280d07b7d98b00f7eef9e4ca62e9c5dff9996b35ec52)
+
+## Run the tests
+
+You need Python 3.14. The tests use saved real transactions and small made-up ones, so they need no internet or database.
+
+```powershell
+py -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m pytest
+```
+
+They cover the checks, including trades altered on purpose. Fetching and saving have no automatic tests.
+
+## Run the checker
+
+These steps are for Windows PowerShell, with PostgreSQL installed in Ubuntu on WSL. Install the Python packages as above first. No wallet or private key is needed.
+
+1. **Start Ubuntu** in a second window and leave it open.
 
    ```powershell
    wsl -d Ubuntu -- sleep infinity
    ```
 
-2. Wait a few seconds, then save the new trades. This continues from the last saved block.
-
-   ```powershell
-   .venv\Scripts\python save_trades.py
-   ```
-
-3. Check them. Only trades without a result are checked.
-
-   ```powershell
-   .venv\Scripts\python check_trades.py
-   ```
-
-Run this at least once a day. The default RPC only keeps recent history (see
-[When something goes wrong](#when-something-goes-wrong)).
-
-## Run it automatically
-
-`run_daily.ps1` does all the steps above. This makes Windows run it at 00:00, 06:00, 12:00
-and 18:00 while you are logged in. If the PC was off or asleep, it runs soon after.
-
-```powershell
-powershell -ExecutionPolicy RemoteSigned -File install_task.ps1
-```
-
-Each run is written to `daily.log`. **If something needs attention, the log opens in
-Notepad.** Look for lines with `PROBLEM`. While any trade is `failed`, it opens on every run.
-
-| To do this | Run this |
-|---|---|
-| Run it now | `Start-ScheduledTask "CoW settlement checker"` |
-| See the last and next run | `Get-ScheduledTaskInfo "CoW settlement checker"` |
-| Read the end of the log | `Get-Content daily.log -Tail 20` |
-| Pause it | `Disable-ScheduledTask "CoW settlement checker"` |
-| Turn it back on | `Enable-ScheduledTask "CoW settlement checker"` |
-| Remove it | `Unregister-ScheduledTask "CoW settlement checker"` |
-
-If you move this folder, run `install_task.ps1` again.
-
-## What the results mean
-
-| Status | Meaning |
-|---|---|
-| `ok` | Every check passed: signed order, tokens, limit price and clearing prices. |
-| `limit_ok` | Passed, but the clearing prices could not be checked. The order was not in the transaction, so it came from CoW's API and was proven genuine by its hash. |
-| `failed` | At least one check failed. The reason is printed on every run. |
-| `unreadable` | The signed order was not found, so nothing was checked. This is not a pass. |
-
-The settlement contract enforces the limit price itself, so a `failed` trade is more likely
-to be a bug in this code than a bad trade. Run the tests first, then look up the
-transaction hash on [Etherscan](https://etherscan.io).
-
-The median price improvement compares each trade with its owner's own limit, not with the
-market price.
-
-## Setup
-
-You need Python 3.14, and Ubuntu in WSL with Postgres installed.
-
-1. Install the Python packages.
-
-   ```powershell
-   py -m venv .venv
-   .venv\Scripts\python -m pip install -r requirements.txt
-   ```
-
-2. Start Ubuntu as in [Daily use](#daily-use), then open Postgres as its admin.
+2. **Create the database** (first time only). Open PostgreSQL:
 
    ```powershell
    wsl -d Ubuntu -u postgres --cd / -- psql
    ```
 
-   Enter these one at a time. `\password` asks for a new password without showing it. Use
-   only letters and digits, because symbols can break the connection string.
+   Enter these one at a time. Use only letters and digits in the password.
 
    ```text
    CREATE ROLE cow LOGIN;
@@ -97,60 +99,60 @@ You need Python 3.14, and Ubuntu in WSL with Postgres installed.
    \q
    ```
 
-3. Create the tables. Do this once: a second run stops with "already exists".
+   Then create the tables:
 
    ```powershell
    Get-Content schema.sql | wsl -d Ubuntu -u postgres --cd / -- psql -d cow_checker -v ON_ERROR_STOP=1 -c "SET ROLE cow" -f -
    ```
 
-4. Create a file called `.env` with these two lines and your own password. Git ignores this
-   file. Never commit it.
-
-   ```text
-   RPC_URL=https://ethereum-rpc.publicnode.com
-   DATABASE_URL=postgresql://cow:YOUR_PASSWORD@localhost:5432/cow_checker
-   ```
-
-5. Run the tests. They need no internet or database.
+3. **Add your settings** (first time only). Copy the example file, then fill in both values in `.env`. Git ignores that file.
 
    ```powershell
-   .venv\Scripts\python -m pytest
+   Copy-Item .env.example .env
+   notepad .env
    ```
 
-The first run of `save_trades.py` saves the last 50 finalized blocks. Later runs continue
-from there.
+4. **Save and check trades.**
 
-## Files
+   ```powershell
+   .venv\Scripts\python save_trades.py
+   .venv\Scripts\python check_trades.py
+   ```
 
-| File | Purpose |
-|---|---|
-| `fetch_trades.py` | Reads Trade events from Ethereum. Run directly, it prints the last 50 blocks and saves nothing. |
-| `save_trades.py` | Saves new trades from finalized blocks to Postgres. |
-| `check_trades.py` | Checks saved trades and stores the results. |
-| `run_daily.ps1` | Starts Ubuntu, then runs both scripts above and writes `daily.log`. |
-| `install_task.ps1` | Makes Windows run `run_daily.ps1` every 6 hours. |
-| `schema.sql` | Defines the `trades` and `trade_checks` tables. |
-| `test_check_trades.py` | Tests for the checks. |
-| `test_transactions.json` | Real transactions used by the tests. |
-| `requirements.txt` | Python packages and their versions. |
+The first run saves the last 50 finalized blocks. Later runs continue from there.
 
-Amounts are stored as whole numbers in each token's smallest unit. For example, 1 USDC is
-stored as 1000000.
+<details>
+<summary>Run it every 6 hours, and fix common problems</summary>
 
-## When something goes wrong
+This makes Windows run everything every 6 hours while you are logged in. It writes to `daily.log`, and opens that log if a step fails or a trade is `failed`.
+
+```powershell
+powershell -ExecutionPolicy RemoteSigned -File install_task.ps1
+```
+
+To remove it: `Unregister-ScheduledTask "CoW settlement checker"`
 
 | Message | What to do |
 |---|---|
-| `Could not connect to Postgres. Is Ubuntu running?` | Do step 1 of Daily use. `wsl -l -v` should show Ubuntu as `Running`. |
-| `Archive requests require a personal token` | You are too far behind for the default RPC. In `.env`, set `RPC_URL=https://rpc.mevblocker.io`, run `save_trades.py`, then change it back. |
-| Changing `RPC_URL` in `.env` has no effect | A variable set in PowerShell wins over `.env`. Run `Remove-Item Env:RPC_URL`, then try again. |
-| A long error ending in `Read timed out` | The RPC was too slow. Run the same script again. It continues where it stopped. |
-| `Nothing new` | Normal. New finalized blocks arrive in batches, a few minutes apart. |
-| `The RPC or CoW's API didn't answer properly` | Run `check_trades.py` again. It continues where it stopped. |
+| `Could not connect to Postgres` | Start Ubuntu (step 1). |
+| `Archive requests require a personal token` | You are too far behind for the default RPC. Set `RPC_URL=https://rpc.mevblocker.io` in `.env`, run `save_trades.py`, then change it back. |
+| Changing `RPC_URL` has no effect | Run `Remove-Item Env:RPC_URL`, then try again. |
+| `Read timed out` | Run the same script again. It continues where it stopped. |
+| `Nothing new` | Normal. New finalized blocks arrive every few minutes. |
 
-## Known limits
+</details>
 
-- Trades from before the first run are not saved.
-- The default RPC refused blocks older than about 30 hours.
-- `limit_ok` trades have no clearing price check.
-- Only the checks have automatic tests, not the fetching or saving.
+## Limits
+
+- **Zero failures is expected.** The settlement contract already enforces limit prices. This is an independent check that the result holds, not a search for a known fault.
+- **It is a small sample:** about 20 hours of trades.
+- **`limit_ok` is a weaker check.** If the owner received slightly less than they should have, but still more than their minimum, it would not be noticed.
+- **It relies on the contract for some rules.** It does not check signatures, expiry times, who received the tokens, or whether an order was overfilled across several transactions.
+- **It does not judge the market price.** It compares each trade only with the owner's own limit.
+- **It trusts a public Ethereum node** to report trades correctly.
+
+## Credits
+
+An AI coding assistant helped write the code and tests.
+
+This project is not affiliated with CoW DAO.
