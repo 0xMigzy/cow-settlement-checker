@@ -1,8 +1,18 @@
-"""Check saved trades against the orders their owners signed, and save the results."""
+"""Check saved trades against the orders their owners signed, and save the results.
 
+ok:         every check passed.
+limit_ok:   the order came from CoW's API, so there were no clearing prices to check.
+            Everything else passed.
+failed:     at least one check failed.
+unreadable: the signed order wasn't found, so nothing was checked.
+"""
+
+import sys
+import time
 from collections import defaultdict
 from typing import NamedTuple
 
+import requests
 from eth_abi import decode, encode
 from eth_abi.exceptions import DecodingError
 from web3 import Web3
@@ -12,6 +22,12 @@ from save_trades import connect_database
 
 # Transactions fetched per request, and saved per database transaction.
 BATCH_SIZE = 50
+
+ORDER_API_URL = "https://api.cow.fi/mainnet/api/v1/orders/"
+API_MAX_ATTEMPTS = 6
+API_SESSION = requests.Session()  # keeps the connection open between requests
+
+NO_ADDRESS = "0x" + "00" * 20
 
 # One %s per Check field, in the same order.
 INSERT_CHECK = """
@@ -78,10 +94,10 @@ class Order(NamedTuple):
     partially_fillable: bool
     sell_balance: str
     buy_balance: str
-    # Not signed: chosen by the settlement.
-    executed_amount: int
-    sell_price: int
-    buy_price: int
+    # Not signed: chosen by the settlement. None if the order came from the API.
+    executed_amount: int | None
+    sell_price: int | None
+    buy_price: int | None
 
 
 class Check(NamedTuple):
@@ -159,20 +175,73 @@ def read_orders(tx_input):
     return orders
 
 
+def fetch_api_order(order_uid):
+    """Return CoW's API record of an order, or None if the API doesn't know it."""
+    for attempt in range(1, API_MAX_ATTEMPTS + 1):
+        response = API_SESSION.get(ORDER_API_URL + order_uid, timeout=20)
+        # 429 means too many requests, so wait 1, 2, 4... seconds and ask again.
+        if response.status_code != 429 or attempt == API_MAX_ATTEMPTS:
+            break
+        time.sleep(2 ** (attempt - 1))
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    return response.json()
+
+
+def read_api_order(record, order_uid):
+    """Turn an API record into an Order, or None if it isn't what the owner signed.
+
+    The API is not trusted: the terms must hash to the order UID, which is on the chain.
+    """
+    order = Order(
+        sell_token=record["sellToken"],
+        buy_token=record["buyToken"],
+        receiver=record["receiver"] or NO_ADDRESS,
+        sell_amount=int(record["sellAmount"]),
+        buy_amount=int(record["buyAmount"]),
+        valid_to=record["validTo"],
+        app_data=bytes.fromhex(record["appData"][2:]),
+        fee_amount=int(record["feeAmount"]),
+        is_buy=record["kind"] == "buy",
+        partially_fillable=record["partiallyFillable"],
+        sell_balance=record["sellTokenBalance"],
+        buy_balance=record["buyTokenBalance"],
+        executed_amount=None,
+        sell_price=None,
+        buy_price=None,
+    )
+    return order if hash_order(order) == order_uid[:66] else None
+
+
+def expected_fee(order, filled):
+    """Return the fee for a fill. A partial fill pays its share, rounded down."""
+    if not order.partially_fillable:
+        return order.fee_amount
+    return order.fee_amount * filled // (order.buy_amount if order.is_buy else order.sell_amount)
+
+
 def expected_amounts(order):
     """Recalculate (sell amount, buy amount, fee) the way the settlement contract does."""
     if order.is_buy:
         bought = order.executed_amount if order.partially_fillable else order.buy_amount
         sold = bought * order.buy_price // order.sell_price
-        filled, total = bought, order.buy_amount
+        fee = expected_fee(order, bought)
     else:
         sold = order.executed_amount if order.partially_fillable else order.sell_amount
         bought = -(-sold * order.sell_price // order.buy_price)  # rounds up
-        filled, total = sold, order.sell_amount
-    fee = order.fee_amount
-    if order.partially_fillable:
-        fee = fee * filled // total
+        fee = expected_fee(order, sold)
     return sold + fee, bought, fee
+
+
+def fill_fits_order(trade, order):
+    """Without clearing prices, check only the side the order fixed, and the fee."""
+    if order.is_buy:
+        filled, total = trade.buy_amount, order.buy_amount
+    else:
+        filled, total = trade.sell_amount - trade.fee_amount, order.sell_amount
+    size_fits = filled <= total if order.partially_fillable else filled == total
+    return size_fits and trade.fee_amount == expected_fee(order, filled)
 
 
 def find_problems(trade, order):
@@ -187,7 +256,10 @@ def find_problems(trade, order):
     if trade.buy_amount * order.sell_amount < sold * order.buy_amount:
         problems.append("worse than the signed limit price")
 
-    if (trade.sell_amount, trade.buy_amount, trade.fee_amount) != expected_amounts(order):
+    if order.sell_price is None:
+        if not fill_fits_order(trade, order):
+            problems.append("filled amount or fee doesn't fit the signed order")
+    elif (trade.sell_amount, trade.buy_amount, trade.fee_amount) != expected_amounts(order):
         problems.append("amounts don't match the clearing prices")
     return problems
 
@@ -231,29 +303,41 @@ def fetch_transactions(w3, tx_hashes):
         return batch.execute()
 
 
-def check_transaction(trades, tx):
+def find_order(trade, orders, fetch_record):
+    """Return the trade's signed order from the transaction, else from the API, else None."""
+    matches = orders[trade.order_uid[:66]]  # "0x" + 64 hex digits = 32 bytes
+    if matches:
+        return matches.pop(0)  # if an order was filled twice, use its fills in turn
+    record = fetch_record(trade.order_uid)
+    return read_api_order(record, trade.order_uid) if record else None
+
+
+def check_transaction(trades, tx, fetch_record):
     """Return a Check for each trade in one transaction.
 
-    unreadable means the signed order wasn't found in the input, so nothing was checked.
+    fetch_record is called with an order UID when the order isn't in the transaction.
     """
     orders = read_orders(bytes(tx["input"]))
     checks = []
     for trade in trades:
-        matches = orders[trade.order_uid[:66]]  # "0x" + 64 hex digits = 32 bytes
-        if matches:
-            order = matches.pop(0)  # if an order was filled twice, use its fills in turn
-            problems = find_problems(trade, order)
-            status = "failed" if problems else "ok"
-            improvement = price_improvement(trade, order) if status == "ok" else None
+        order = find_order(trade, orders, fetch_record)
+        problems = find_problems(trade, order) if order else []
+        if order is None:
+            status = "unreadable"
+        elif problems:
+            status = "failed"
+        elif order.sell_price is None:
+            status = "limit_ok"
         else:
-            status, problems, improvement = "unreadable", [], None
+            status = "ok"
+        passed = status in ("ok", "limit_ok")
         checks.append(
             Check(
                 block_number=trade.block_number,
                 log_index=trade.log_index,
                 status=status,
                 problems="; ".join(problems),
-                improvement_bps=improvement,
+                improvement_bps=price_improvement(trade, order) if passed else None,
                 called_contract=tx["to"],
             )
         )
@@ -272,7 +356,7 @@ def check_new_trades(w3, conn):
         batch = tx_hashes[start : start + BATCH_SIZE]
         checks = []
         for tx_hash, tx in zip(batch, fetch_transactions(w3, batch)):
-            checks.extend(check_transaction(trades_by_tx[tx_hash], tx))
+            checks.extend(check_transaction(trades_by_tx[tx_hash], tx, fetch_api_order))
         with conn.transaction(), conn.cursor() as cur:
             cur.executemany(INSERT_CHECK, checks)
 
@@ -281,7 +365,7 @@ def print_summary(conn):
     """Print the totals for every result saved so far, not only the new ones."""
     totals = dict(conn.execute("SELECT status, COUNT(*) FROM trade_checks GROUP BY status"))
     print(f"Results saved for {sum(totals.values())} trades")
-    for status in ("ok", "failed", "unreadable"):
+    for status in ("ok", "limit_ok", "failed", "unreadable"):
         print(f"{status}: {totals.get(status, 0)}")
 
     for contract, count in conn.execute(
@@ -308,7 +392,13 @@ def print_summary(conn):
 def main():
     w3 = connect()
     with connect_database() as conn:
-        check_new_trades(w3, conn)
+        try:
+            check_new_trades(w3, conn)
+        except requests.RequestException as error:
+            sys.exit(
+                f"The RPC or CoW's API didn't answer properly: {error}\n"
+                "Finished batches are saved. Run this again to check the rest."
+            )
         print_summary(conn)
 
 

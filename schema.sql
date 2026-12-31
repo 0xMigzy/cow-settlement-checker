@@ -17,7 +17,7 @@ CREATE TABLE trades (
 CREATE TABLE trade_checks (
     block_number    BIGINT  NOT NULL,
     log_index       INTEGER NOT NULL,
-    status          TEXT    NOT NULL CHECK (status IN ('ok', 'failed', 'unreadable')),
+    status          TEXT    NOT NULL CHECK (status IN ('ok', 'limit_ok', 'failed', 'unreadable')),
     problems        TEXT    NOT NULL,  -- what went wrong; empty unless failed
     improvement_bps NUMERIC,           -- 100 = 1% better than the limit; NULL if not known
     called_contract TEXT    NOT NULL,  -- the contract the transaction was sent to

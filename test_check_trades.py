@@ -4,17 +4,23 @@ import json
 from pathlib import Path
 
 import pytest
+import requests
 from eth_abi import encode
 
+import check_trades
 from check_trades import (
+    API_MAX_ATTEMPTS,
+    NO_ADDRESS,
     SETTLE_ID,
     SETTLE_TYPES,
     Order,
     check_transaction,
     expected_amounts,
+    fetch_api_order,
     find_problems,
     hash_order,
     price_improvement,
+    read_api_order,
     read_orders,
 )
 from fetch_trades import SETTLEMENT_CONTRACT, Trade
@@ -26,6 +32,7 @@ ORDER_KINDS = ["sell", "buy", "sell_partial", "buy_partial"]
 WRONG_TOKENS = "tokens differ from the signed order"
 WORSE_THAN_LIMIT = "worse than the signed limit price"
 WRONG_AMOUNTS = "amounts don't match the clearing prices"
+WRONG_FILL = "filled amount or fee doesn't fit the signed order"
 
 TOKEN_A = "0x" + "aa" * 20
 TOKEN_B = "0x" + "bb" * 20
@@ -40,10 +47,26 @@ def load_example(name):
     return trades, tx
 
 
-def check_one(trade, tx):
+def unknown_to_api(order_uid):
+    """Stands in for the API when it doesn't know the order."""
+    return None
+
+
+def api_not_needed(order_uid):
+    """Stands in for the API when the order is in the transaction."""
+    raise AssertionError("the API should not be asked")
+
+
+def check_one(trade, tx, fetch_record=unknown_to_api):
     """Check a single trade and return its result."""
-    [check] = check_transaction([trade], tx)
+    [check] = check_transaction([trade], tx, fetch_record)
     return check
+
+
+def load_api_example():
+    """Return a real trade whose order isn't in its transaction, and the API's record of it."""
+    [trade], tx = load_example("not_in_transaction")
+    return trade, tx, dict(EXAMPLES["not_in_transaction"]["api_record"])
 
 
 def make_order(**changes):
@@ -102,14 +125,14 @@ def make_input(order, flags, executed_amounts):
 @pytest.mark.parametrize("name", ORDER_KINDS + ["two_trades", "through_another_contract"])
 def test_real_trades_are_ok(name):
     trades, tx = load_example(name)
-    checks = check_transaction(trades, tx)
+    checks = check_transaction(trades, tx, api_not_needed)
     assert [(check.status, check.problems) for check in checks] == [("ok", "")] * len(trades)
     assert [check.log_index for check in checks] == [trade.log_index for trade in trades]
 
 
-def test_unknown_input_format_is_unreadable():
-    [trade], tx = load_example("unreadable")
-    check = check_one(trade, tx)
+def test_order_found_nowhere_is_unreadable():
+    trade, tx, _ = load_api_example()
+    check = check_one(trade, tx, unknown_to_api)
     assert check.status == "unreadable"
     assert check.improvement_bps is None
     assert check.called_contract == tx["to"]
@@ -117,7 +140,8 @@ def test_unknown_input_format_is_unreadable():
 
 def test_each_trade_is_matched_to_its_own_order():
     trades, tx = load_example("two_trades")
-    checks = check_transaction(trades[::-1], tx)  # reversed, so position can't be used
+    # Reversed, so the position can't be used.
+    checks = check_transaction(trades[::-1], tx, api_not_needed)
     assert [check.status for check in checks] == ["ok", "ok"]
 
 
@@ -230,7 +254,7 @@ def test_order_filled_twice_uses_each_fill_once():
     first = make_trade(order_uid=uid, sell_amount=100, buy_amount=200)
     second = make_trade(order_uid=uid, sell_amount=300, buy_amount=600)
 
-    checks = check_transaction([first, second, second], tx)
+    checks = check_transaction([first, second, second], tx, unknown_to_api)
     # There were only two fills, so a third trade has nothing left to match.
     assert [check.status for check in checks] == ["ok", "ok", "unreadable"]
 
@@ -276,3 +300,115 @@ def test_real_call_is_found_after_a_chance_match():
     [trade], tx = load_example("sell")
     tx["input"] = SETTLE_ID + b"\xff" * 400 + tx["input"]
     assert check_one(trade, tx).status == "ok"
+
+
+# 7. Orders from CoW's API
+
+
+def test_order_from_the_api_is_limit_ok():
+    trade, tx, record = load_api_example()
+    check = check_one(trade, tx, {trade.order_uid: record}.get)
+    assert (check.status, check.problems) == ("limit_ok", "")
+    assert check.improvement_bps >= 0
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("sellAmount", "1"),
+        ("buyAmount", "1"),
+        ("validTo", 1),
+        ("receiver", SETTLEMENT_CONTRACT.lower()),
+        ("kind", "buy"),
+        ("partiallyFillable", True),
+        ("sellTokenBalance", "internal"),
+    ],
+)
+def test_false_api_record_is_unreadable(field, value):
+    trade, tx, record = load_api_example()
+    assert record[field] != value
+    record[field] = value
+    assert check_one(trade, tx, lambda order_uid: record).status == "unreadable"
+
+
+def test_api_order_without_a_receiver_uses_the_zero_address():
+    _, _, record = load_api_example()
+    record["receiver"] = NO_ADDRESS
+    with_zero = make_order(
+        sell_token=record["sellToken"],
+        buy_token=record["buyToken"],
+        receiver=NO_ADDRESS,
+        sell_amount=int(record["sellAmount"]),
+        buy_amount=int(record["buyAmount"]),
+        valid_to=record["validTo"],
+        app_data=bytes.fromhex(record["appData"][2:]),
+    )
+    record["receiver"] = None
+    order = read_api_order(record, hash_order(with_zero) + "00" * 24)
+    assert order is not None and order.receiver == NO_ADDRESS
+
+
+def test_bad_trade_with_an_api_order_fails():
+    trade, tx, record = load_api_example()
+    check = check_one(trade._replace(buy_amount=1), tx, lambda order_uid: record)
+    assert (check.status, check.problems) == ("failed", WORSE_THAN_LIMIT)
+    assert check.improvement_bps is None
+
+
+@pytest.mark.parametrize(
+    "order_changes, trade_changes, expected",
+    [
+        # Sell exactly 1000. Getting more B than the limit is fine.
+        ({}, {}, []),
+        ({}, {"buy_amount": 2500}, []),
+        ({}, {"sell_amount": 999}, [WRONG_FILL]),
+        # Buy exactly 2000. Paying less A than the limit is fine.
+        ({"is_buy": True}, {"sell_amount": 900}, []),
+        ({"is_buy": True}, {"buy_amount": 2001}, [WRONG_FILL]),
+        # Partially fillable: any size up to the total.
+        ({"partially_fillable": True}, {"sell_amount": 500, "buy_amount": 1000}, []),
+        ({"partially_fillable": True}, {"sell_amount": 1001, "buy_amount": 2002}, [WRONG_FILL]),
+        # The fee must be the signed one.
+        ({"fee_amount": 10}, {"sell_amount": 1010, "fee_amount": 10}, []),
+        ({"fee_amount": 10}, {"sell_amount": 1009, "fee_amount": 9}, [WRONG_FILL]),
+    ],
+)
+def test_fill_without_clearing_prices(order_changes, trade_changes, expected):
+    order = make_order(executed_amount=None, sell_price=None, buy_price=None, **order_changes)
+    assert find_problems(make_trade(**trade_changes), order) == expected
+
+
+def fake_api(monkeypatch, status_codes):
+    """Make the API answer with these status codes in turn. Returns the list of waits."""
+    answers = iter(status_codes)
+
+    def get(url, timeout):
+        response = requests.Response()
+        response.status_code = next(answers)
+        response._content = b'{"kind": "sell"}'
+        return response
+
+    waits = []
+    monkeypatch.setattr(check_trades.API_SESSION, "get", get)
+    monkeypatch.setattr(check_trades.time, "sleep", waits.append)
+    return waits
+
+
+def test_api_is_asked_again_after_too_many_requests(monkeypatch):
+    waits = fake_api(monkeypatch, [429, 429, 200])
+    assert fetch_api_order("0x") == {"kind": "sell"}
+    assert waits == [1, 2]
+
+
+def test_api_without_the_order_returns_none(monkeypatch):
+    fake_api(monkeypatch, [404])
+    assert fetch_api_order("0x") is None
+
+
+@pytest.mark.parametrize("status_codes", [[500], [429] * API_MAX_ATTEMPTS])
+def test_api_failure_stops_the_check(monkeypatch, status_codes):
+    # It must not be saved as unreadable: the order may exist.
+    waits = fake_api(monkeypatch, status_codes)
+    with pytest.raises(requests.HTTPError):
+        fetch_api_order("0x")
+    assert len(waits) == len(status_codes) - 1  # no pointless wait after the last try
