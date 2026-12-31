@@ -5,6 +5,7 @@ import sys
 
 import psycopg
 import requests
+from dotenv import load_dotenv
 
 from fetch_trades import BLOCK_COUNT, connect, get_trades
 
@@ -20,6 +21,20 @@ INSERT INTO trades (
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (block_number, log_index) DO NOTHING
 """
+
+
+def connect_database():
+    """Connect to the Postgres database named by DATABASE_URL in .env."""
+    load_dotenv()
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        sys.exit("DATABASE_URL is missing. Add it to .env")
+
+    # autocommit makes each conn.transaction() below commit as soon as it ends.
+    try:
+        return psycopg.connect(database_url, autocommit=True, connect_timeout=10)
+    except psycopg.OperationalError as error:
+        sys.exit(f"Could not connect to Postgres. Is Ubuntu running?\n{error}")
 
 
 def get_last_saved_block(conn):
@@ -60,18 +75,9 @@ def save_new_trades(w3, conn):
 
 
 def main():
-    w3 = connect()  # also loads .env, so DATABASE_URL is available below
-    database_url = os.environ.get("DATABASE_URL")
-    if not database_url:
-        sys.exit("DATABASE_URL is missing. Add it to .env")
+    w3 = connect()
 
-    # autocommit makes each conn.transaction() above commit as soon as it ends.
-    try:
-        conn = psycopg.connect(database_url, autocommit=True, connect_timeout=10)
-    except psycopg.OperationalError as error:
-        sys.exit(f"Could not connect to Postgres. Is Ubuntu running?\n{error}")
-
-    with conn:
+    with connect_database() as conn:
         try:
             save_new_trades(w3, conn)
         except requests.HTTPError as error:
