@@ -1,7 +1,6 @@
-"""Check every saved trade against the order its owner signed. Reads only, saves nothing."""
+"""Check saved trades against the orders their owners signed, and save the results."""
 
-from collections import Counter, defaultdict
-from statistics import median_low
+from collections import defaultdict
 from typing import NamedTuple
 
 from eth_abi import decode, encode
@@ -11,8 +10,17 @@ from web3 import Web3
 from fetch_trades import SETTLEMENT_CONTRACT, Trade, connect
 from save_trades import connect_database
 
-# Transactions fetched per request.
+# Transactions fetched per request, and saved per database transaction.
 BATCH_SIZE = 50
+
+# One %s per Check field, in the same order.
+INSERT_CHECK = """
+INSERT INTO trade_checks (
+    block_number, log_index, status, problems, improvement_bps, called_contract
+)
+VALUES (%s, %s, %s, %s, %s, %s)
+ON CONFLICT (block_number, log_index) DO NOTHING
+"""
 
 # The input of settle(): tokens, clearing prices, trades, interactions.
 SETTLE_TYPES = [
@@ -74,6 +82,17 @@ class Order(NamedTuple):
     executed_amount: int
     sell_price: int
     buy_price: int
+
+
+class Check(NamedTuple):
+    """The result for one trade. Same names and order as the columns in schema.sql."""
+
+    block_number: int
+    log_index: int
+    status: str
+    problems: str
+    improvement_bps: int | None
+    called_contract: str
 
 
 def hash_order(order):
@@ -176,14 +195,25 @@ def find_problems(trade, order):
 def price_improvement(trade, order):
     """Return how much better than the limit the price was, in basis points (100 = 1%)."""
     limit = (trade.sell_amount - trade.fee_amount) * order.buy_amount
+    if limit == 0:
+        return None  # a limit of 0 accepts any price, so there is nothing to compare
     return (trade.buy_amount * order.sell_amount - limit) * 10_000 // limit
 
 
-def load_trades(conn):
-    """Return every saved trade, grouped by transaction hash."""
+def load_unchecked_trades(conn):
+    """Return every trade with no saved result yet, grouped by transaction hash."""
     rows = conn.execute(
-        "SELECT block_number, log_index, tx_hash, order_uid, sell_token, buy_token,"
-        " sell_amount, buy_amount, fee_amount FROM trades ORDER BY block_number, log_index"
+        """
+        SELECT block_number, log_index, tx_hash, order_uid, sell_token, buy_token,
+               sell_amount, buy_amount, fee_amount
+        FROM trades
+        WHERE NOT EXISTS (
+            SELECT 1 FROM trade_checks
+            WHERE trade_checks.block_number = trades.block_number
+              AND trade_checks.log_index = trades.log_index
+        )
+        ORDER BY block_number, log_index
+        """
     )
     trades = defaultdict(list)
     for row in rows:
@@ -201,52 +231,85 @@ def fetch_transactions(w3, tx_hashes):
         return batch.execute()
 
 
-def check_transaction(trades, tx_input):
-    """Yield (trade, status, problems, order) for each trade in one transaction.
+def check_transaction(trades, tx):
+    """Return a Check for each trade in one transaction.
 
     unreadable means the signed order wasn't found in the input, so nothing was checked.
     """
-    orders = read_orders(tx_input)
+    orders = read_orders(bytes(tx["input"]))
+    checks = []
     for trade in trades:
         matches = orders[trade.order_uid[:66]]  # "0x" + 64 hex digits = 32 bytes
-        if not matches:
-            yield trade, "unreadable", [], None
-            continue
-        order = matches.pop(0)  # if an order was filled twice, use its fills in turn
-        problems = find_problems(trade, order)
-        yield trade, "failed" if problems else "ok", problems, order
+        if matches:
+            order = matches.pop(0)  # if an order was filled twice, use its fills in turn
+            problems = find_problems(trade, order)
+            status = "failed" if problems else "ok"
+            improvement = price_improvement(trade, order) if status == "ok" else None
+        else:
+            status, problems, improvement = "unreadable", [], None
+        checks.append(
+            Check(
+                block_number=trade.block_number,
+                log_index=trade.log_index,
+                status=status,
+                problems="; ".join(problems),
+                improvement_bps=improvement,
+                called_contract=tx["to"],
+            )
+        )
+    return checks
+
+
+def check_new_trades(w3, conn):
+    """Check every unchecked trade, saving the results one batch at a time."""
+    trades_by_tx = load_unchecked_trades(conn)
+    tx_hashes = list(trades_by_tx)
+    print(f"Checking new trades in {len(tx_hashes)} transactions")
+
+    # Each batch is all-or-nothing. If one fails, the batches before it stay saved
+    # and the next run checks only what is left.
+    for start in range(0, len(tx_hashes), BATCH_SIZE):
+        batch = tx_hashes[start : start + BATCH_SIZE]
+        checks = []
+        for tx_hash, tx in zip(batch, fetch_transactions(w3, batch)):
+            checks.extend(check_transaction(trades_by_tx[tx_hash], tx))
+        with conn.transaction(), conn.cursor() as cur:
+            cur.executemany(INSERT_CHECK, checks)
+
+
+def print_summary(conn):
+    """Print the totals for every result saved so far, not only the new ones."""
+    totals = dict(conn.execute("SELECT status, COUNT(*) FROM trade_checks GROUP BY status"))
+    print(f"Results saved for {sum(totals.values())} trades")
+    for status in ("ok", "failed", "unreadable"):
+        print(f"{status}: {totals.get(status, 0)}")
+
+    for contract, count in conn.execute(
+        "SELECT called_contract, COUNT(*) FROM trade_checks WHERE status = 'unreadable'"
+        " GROUP BY called_contract ORDER BY COUNT(*) DESC"
+    ):
+        print(f"  {count} sent through {contract}")
+
+    for block_number, log_index, tx_hash, problems in conn.execute(
+        "SELECT block_number, log_index, tx_hash, problems"
+        " FROM trade_checks JOIN trades USING (block_number, log_index)"
+        " WHERE status = 'failed' ORDER BY block_number, log_index"
+    ):
+        print(f"FAILED block {block_number}, log {log_index}, {tx_hash}: {problems}")
+
+    # percentile_disc(0.5) is the median: the middle value when they are sorted.
+    median = conn.execute(
+        "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY improvement_bps) FROM trade_checks"
+    ).fetchone()[0]
+    if median is not None:
+        print(f"Median price improvement over the limit: {median} basis points (100 = 1%)")
 
 
 def main():
     w3 = connect()
     with connect_database() as conn:
-        trades_by_tx = load_trades(conn)
-
-    totals = Counter()
-    unreadable_contracts = Counter()
-    improvements = []
-    tx_hashes = list(trades_by_tx)
-    for start in range(0, len(tx_hashes), BATCH_SIZE):
-        batch = tx_hashes[start : start + BATCH_SIZE]
-        for tx_hash, tx in zip(batch, fetch_transactions(w3, batch)):
-            results = check_transaction(trades_by_tx[tx_hash], bytes(tx["input"]))
-            for trade, status, problems, order in results:
-                totals[status] += 1
-                if status == "failed":
-                    print(f"FAILED block {trade.block_number}, log {trade.log_index}, {tx_hash}")
-                    print(f"  {'; '.join(problems)}")
-                elif status == "unreadable":
-                    unreadable_contracts[tx["to"]] += 1
-                elif order.buy_amount > 0:  # a limit of 0 accepts any price
-                    improvements.append(price_improvement(trade, order))
-
-    print(f"Read {totals.total()} trades in {len(tx_hashes)} transactions")
-    for status in ("ok", "failed", "unreadable"):
-        print(f"{status}: {totals[status]}")
-    for contract, count in unreadable_contracts.most_common():
-        print(f"  {count} sent through {contract}")
-    if improvements:
-        print(f"Median price improvement over the limit: {median_low(improvements)} basis points (100 = 1%)")
+        check_new_trades(w3, conn)
+        print_summary(conn)
 
 
 if __name__ == "__main__":

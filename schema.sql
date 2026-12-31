@@ -12,3 +12,15 @@ CREATE TABLE trades (
     fee_amount   NUMERIC(78,0) NOT NULL,
     PRIMARY KEY (block_number, log_index)
 );
+
+-- One row per checked trade: the result of check_trades.py.
+CREATE TABLE trade_checks (
+    block_number    BIGINT  NOT NULL,
+    log_index       INTEGER NOT NULL,
+    status          TEXT    NOT NULL CHECK (status IN ('ok', 'failed', 'unreadable')),
+    problems        TEXT    NOT NULL,  -- what went wrong; empty unless failed
+    improvement_bps NUMERIC,           -- 100 = 1% better than the limit; NULL if not known
+    called_contract TEXT    NOT NULL,  -- the contract the transaction was sent to
+    PRIMARY KEY (block_number, log_index),
+    FOREIGN KEY (block_number, log_index) REFERENCES trades
+);
