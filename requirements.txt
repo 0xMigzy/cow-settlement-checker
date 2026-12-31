@@ -1,0 +1,6 @@
+web3==8.0.0
+eth-abi==6.0.0
+requests==2.34.2
+python-dotenv==1.2.5
+psycopg[binary]==3.3.11
+pytest==9.2.0
