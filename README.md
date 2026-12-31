@@ -31,6 +31,29 @@ All commands are for PowerShell on Windows, run from this folder.
 Run this at least once a day. The default RPC only keeps recent history (see
 [When something goes wrong](#when-something-goes-wrong)).
 
+## Run it automatically
+
+`run_daily.ps1` does all the steps above. This makes Windows run it at 00:00, 06:00, 12:00
+and 18:00 while you are logged in. If the PC was off or asleep, it runs soon after.
+
+```powershell
+powershell -ExecutionPolicy RemoteSigned -File install_task.ps1
+```
+
+Each run is written to `daily.log`. **If something needs attention, the log opens in
+Notepad.** Look for lines with `PROBLEM`. While any trade is `failed`, it opens on every run.
+
+| To do this | Run this |
+|---|---|
+| Run it now | `Start-ScheduledTask "CoW settlement checker"` |
+| See the last and next run | `Get-ScheduledTaskInfo "CoW settlement checker"` |
+| Read the end of the log | `Get-Content daily.log -Tail 20` |
+| Pause it | `Disable-ScheduledTask "CoW settlement checker"` |
+| Turn it back on | `Enable-ScheduledTask "CoW settlement checker"` |
+| Remove it | `Unregister-ScheduledTask "CoW settlement checker"` |
+
+If you move this folder, run `install_task.ps1` again.
+
 ## What the results mean
 
 | Status | Meaning |
@@ -104,6 +127,8 @@ from there.
 | `fetch_trades.py` | Reads Trade events from Ethereum. Run directly, it prints the last 50 blocks and saves nothing. |
 | `save_trades.py` | Saves new trades from finalized blocks to Postgres. |
 | `check_trades.py` | Checks saved trades and stores the results. |
+| `run_daily.ps1` | Starts Ubuntu, then runs both scripts above and writes `daily.log`. |
+| `install_task.ps1` | Makes Windows run `run_daily.ps1` every 6 hours. |
 | `schema.sql` | Defines the `trades` and `trade_checks` tables. |
 | `test_check_trades.py` | Tests for the checks. |
 | `test_transactions.json` | Real transactions used by the tests. |

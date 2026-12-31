@@ -362,7 +362,7 @@ def check_new_trades(w3, conn):
 
 
 def print_summary(conn):
-    """Print the totals for every result saved so far, not only the new ones."""
+    """Print the totals for every result saved so far. Return how many failed."""
     totals = dict(conn.execute("SELECT status, COUNT(*) FROM trade_checks GROUP BY status"))
     print(f"Results saved for {sum(totals.values())} trades")
     for status in ("ok", "limit_ok", "failed", "unreadable"):
@@ -387,6 +387,7 @@ def print_summary(conn):
     ).fetchone()[0]
     if median is not None:
         print(f"Median price improvement over the limit: {median} basis points (100 = 1%)")
+    return totals.get("failed", 0)
 
 
 def main():
@@ -399,7 +400,9 @@ def main():
                 f"The RPC or CoW's API didn't answer properly: {error}\n"
                 "Finished batches are saved. Run this again to check the rest."
             )
-        print_summary(conn)
+        failed = print_summary(conn)
+    if failed:
+        sys.exit(2)  # lets run_daily.ps1 tell a failed trade (2) from an error (1)
 
 
 if __name__ == "__main__":
