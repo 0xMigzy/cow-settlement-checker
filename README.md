@@ -1,6 +1,10 @@
 # CoW settlement checker
 
-This Python tool saves real CoW Protocol trades from Ethereum into PostgreSQL and checks each one against the order its owner signed.
+When you trade on CoW Protocol, you sign the worst price you'll accept. My tool checks that real trades stuck to that. I ran it on 10,000+ trades. 600+ couldn't be fully checked at first, so I worked out why and fixed it.
+
+Built with Python, PostgreSQL and dbt.
+
+![Bar chart of trades fully checked. Before the fix: 94% of the 10,475 trades. After the fix: 100% of the same trades.](docs/before-after.svg)
 
 ## Results
 
@@ -57,16 +61,11 @@ A wrong guess about where the arguments are can't give a false `ok`. Whatever th
 
 ## How it works
 
-```text
-Ethereum
-   |   fetch_trades.py   reads Trade events from the settlement contract
-   v
-PostgreSQL
-   |   save_trades.py    stores them, continuing from the last saved block
-   v
-Checks
-       check_trades.py   finds each signed order, compares it, saves the result
-```
+![Flow diagram in five steps. Real CoW trades on Ethereum are saved in PostgreSQL. The tool finds each trade's signed order, whose hash must match the order ID. It checks the trade's tokens, price and amounts against that order. dbt then tests the results and builds summary tables. The step that finds the signed order is highlighted as the one that was fixed.](docs/how-it-works.svg)
+
+- `fetch_trades.py` reads `Trade` events from the settlement contract.
+- `save_trades.py` stores them in PostgreSQL, continuing from the last saved block.
+- `check_trades.py` finds each signed order, compares the trade with it and saves the result.
 
 For each trade, the checks ask:
 
