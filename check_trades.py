@@ -4,7 +4,7 @@ ok:         every check passed.
 limit_ok:   the order came from CoW's API, so there were no clearing prices to check.
             Everything else passed.
 failed:     at least one check failed.
-unreadable: the signed order wasn't found, so nothing was checked.
+unreadable: the signed order wasn't found, so nothing was checked. Each run tries again.
 """
 
 import sys
@@ -29,13 +29,18 @@ API_SESSION = requests.Session()  # keeps the connection open between requests
 
 NO_ADDRESS = "0x" + "00" * 20
 
-# One %s per Check field, in the same order.
+# One %s per Check field, in the same order. Only an unreadable result can be replaced.
 INSERT_CHECK = """
 INSERT INTO trade_checks (
     block_number, log_index, status, problems, improvement_bps, called_contract
 )
 VALUES (%s, %s, %s, %s, %s, %s)
-ON CONFLICT (block_number, log_index) DO NOTHING
+ON CONFLICT (block_number, log_index) DO UPDATE
+SET status = EXCLUDED.status,
+    problems = EXCLUDED.problems,
+    improvement_bps = EXCLUDED.improvement_bps,
+    called_contract = EXCLUDED.called_contract
+WHERE trade_checks.status = 'unreadable'
 """
 
 # The input of settle(): tokens, clearing prices, trades, interactions.
@@ -247,6 +252,13 @@ def fill_fits_order(trade, order):
 def find_problems(trade, order):
     """Return a list of everything wrong with a trade. Empty means it is ok."""
     problems = []
+
+    # An order UID is the order hash (32 bytes), the owner (20) and the expiry (4), in hex
+    # after "0x". The hash was already matched when the order was found.
+    if trade.order_uid[66:106] != trade.owner[2:].lower():
+        problems.append("owner differs from the order UID")
+    if trade.order_uid[106:] != f"{order.valid_to:08x}":
+        problems.append("expiry differs from the order UID")
     if (trade.sell_token.lower(), trade.buy_token.lower()) != (order.sell_token, order.buy_token):
         problems.append("tokens differ from the signed order")
 
@@ -273,16 +285,17 @@ def price_improvement(trade, order):
 
 
 def load_unchecked_trades(conn):
-    """Return every trade with no saved result yet, grouped by transaction hash."""
+    """Return every trade that is new or was unreadable, grouped by transaction hash."""
     rows = conn.execute(
         """
         SELECT block_number, log_index, tx_hash, order_uid, sell_token, buy_token,
-               sell_amount, buy_amount, fee_amount
+               sell_amount, buy_amount, fee_amount, owner
         FROM trades
         WHERE NOT EXISTS (
             SELECT 1 FROM trade_checks
             WHERE trade_checks.block_number = trades.block_number
               AND trade_checks.log_index = trades.log_index
+              AND trade_checks.status <> 'unreadable'
         )
         ORDER BY block_number, log_index
         """
@@ -290,7 +303,7 @@ def load_unchecked_trades(conn):
     trades = defaultdict(list)
     for row in rows:
         # Postgres returns NUMERIC as Decimal, so turn the amounts back into int.
-        trade = Trade(*row[:6], *map(int, row[6:]))
+        trade = Trade(*row[:6], *map(int, row[6:9]), row[9])
         trades[trade.tx_hash].append(trade)
     return trades
 
@@ -348,7 +361,7 @@ def check_new_trades(w3, conn):
     """Check every unchecked trade, saving the results one batch at a time."""
     trades_by_tx = load_unchecked_trades(conn)
     tx_hashes = list(trades_by_tx)
-    print(f"Checking new trades in {len(tx_hashes)} transactions")
+    print(f"Checking new or unreadable trades in {len(tx_hashes)} transactions")
 
     # Each batch is all-or-nothing. If one fails, the batches before it stay saved
     # and the next run checks only what is left.
@@ -362,24 +375,19 @@ def check_new_trades(w3, conn):
 
 
 def print_summary(conn):
-    """Print the totals for every result saved so far. Return how many failed."""
+    """Print the totals for every result saved so far. Return how many need attention."""
     totals = dict(conn.execute("SELECT status, COUNT(*) FROM trade_checks GROUP BY status"))
     print(f"Results saved for {sum(totals.values())} trades")
     for status in ("ok", "limit_ok", "failed", "unreadable"):
         print(f"{status}: {totals.get(status, 0)}")
 
-    for contract, count in conn.execute(
-        "SELECT called_contract, COUNT(*) FROM trade_checks WHERE status = 'unreadable'"
-        " GROUP BY called_contract ORDER BY COUNT(*) DESC"
-    ):
-        print(f"  {count} sent through {contract}")
-
-    for block_number, log_index, tx_hash, problems in conn.execute(
-        "SELECT block_number, log_index, tx_hash, problems"
+    for status, block_number, log_index, tx_hash, problems in conn.execute(
+        "SELECT status, block_number, log_index, tx_hash, problems"
         " FROM trade_checks JOIN trades USING (block_number, log_index)"
-        " WHERE status = 'failed' ORDER BY block_number, log_index"
+        " WHERE status IN ('failed', 'unreadable') ORDER BY block_number, log_index"
     ):
-        print(f"FAILED block {block_number}, log {log_index}, {tx_hash}: {problems}")
+        reason = problems or "signed order not found"
+        print(f"{status.upper()} block {block_number}, log {log_index}, {tx_hash}: {reason}")
 
     # percentile_disc(0.5) is the median: the middle value when they are sorted.
     median = conn.execute(
@@ -387,7 +395,7 @@ def print_summary(conn):
     ).fetchone()[0]
     if median is not None:
         print(f"Median price improvement over the limit: {median} basis points (100 = 1%)")
-    return totals.get("failed", 0)
+    return totals.get("failed", 0) + totals.get("unreadable", 0)
 
 
 def main():
@@ -400,9 +408,9 @@ def main():
                 f"The RPC or CoW's API didn't answer properly: {error}\n"
                 "Finished batches are saved. Run this again to check the rest."
             )
-        failed = print_summary(conn)
-    if failed:
-        sys.exit(2)  # lets run_daily.ps1 tell a failed trade (2) from an error (1)
+        need_attention = print_summary(conn)
+    if need_attention:
+        sys.exit(2)  # lets run_daily.ps1 tell a trade to look at (2) from an error (1)
 
 
 if __name__ == "__main__":

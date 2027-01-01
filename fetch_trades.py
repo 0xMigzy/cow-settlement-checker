@@ -39,6 +39,7 @@ class Trade(NamedTuple):
     sell_amount: int
     buy_amount: int
     fee_amount: int
+    owner: str
 
 
 def connect():
@@ -83,6 +84,8 @@ def decode_trade(log):
         sell_amount=sell_amount,
         buy_amount=buy_amount,
         fee_amount=fee_amount,
+        # topics[0] is the event ID, topics[1] the owner: an address is the last 20 of 32 bytes.
+        owner=Web3.to_checksum_address(log["topics"][1][-20:]),
     )
 
 

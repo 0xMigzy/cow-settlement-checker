@@ -29,6 +29,8 @@ from fetch_trades import SETTLEMENT_CONTRACT, Trade
 EXAMPLES = json.loads(Path(__file__).with_name("test_transactions.json").read_text(encoding="utf-8"))
 ORDER_KINDS = ["sell", "buy", "sell_partial", "buy_partial"]
 
+WRONG_OWNER = "owner differs from the order UID"
+WRONG_EXPIRY = "expiry differs from the order UID"
 WRONG_TOKENS = "tokens differ from the signed order"
 WORSE_THAN_LIMIT = "worse than the signed limit price"
 WRONG_AMOUNTS = "amounts don't match the clearing prices"
@@ -37,6 +39,8 @@ WRONG_FILL = "filled amount or fee doesn't fit the signed order"
 TOKEN_A = "0x" + "aa" * 20
 TOKEN_B = "0x" + "bb" * 20
 OWNER = "0x" + "cc" * 20
+VALID_TO = 1_800_000_000
+UID_END = "cc" * 20 + f"{VALID_TO:08x}"  # the owner and expiry at the end of an order UID
 
 
 def load_example(name):
@@ -77,7 +81,7 @@ def make_order(**changes):
         receiver=OWNER,
         sell_amount=1000,
         buy_amount=2000,
-        valid_to=1_800_000_000,
+        valid_to=VALID_TO,
         app_data=bytes(32),
         fee_amount=0,
         is_buy=False,
@@ -97,12 +101,13 @@ def make_trade(**changes):
         block_number=1,
         log_index=1,
         tx_hash="0x" + "11" * 32,
-        order_uid="0x" + "00" * 56,
+        order_uid="0x" + "00" * 32 + UID_END,
         sell_token=TOKEN_A,
         buy_token=TOKEN_B,
         sell_amount=1000,
         buy_amount=2000,
         fee_amount=0,
+        owner=OWNER,
     )
     return trade._replace(**changes)
 
@@ -164,6 +169,28 @@ def test_wrong_token_fails(field):
     [trade], tx = load_example("sell")
     check = check_one(trade._replace(**{field: SETTLEMENT_CONTRACT}), tx)
     assert (check.status, check.problems) == ("failed", WRONG_TOKENS)
+
+
+def test_price_below_the_limit_fails():
+    [trade], tx = load_example("sell")
+    [[order]] = read_orders(tx["input"]).values()
+    check = check_one(trade._replace(buy_amount=order.buy_amount - 1), tx)
+    assert check.status == "failed"
+    assert WORSE_THAN_LIMIT in check.problems
+
+
+# The hash part of the UID still matches, so the order is found and then compared.
+WRONG_UID_ENDS = [
+    (lambda uid: uid[:66] + "11" * 20 + uid[106:], WRONG_OWNER),
+    (lambda uid: uid[:106] + "00000001", WRONG_EXPIRY),
+]
+
+
+@pytest.mark.parametrize("alter, problem", WRONG_UID_ENDS, ids=["owner", "expiry"])
+def test_wrong_owner_or_expiry_in_the_uid_fails(alter, problem):
+    [trade], tx = load_example("sell")
+    check = check_one(trade._replace(order_uid=alter(trade.order_uid)), tx)
+    assert (check.status, check.problems) == ("failed", problem)
 
 
 def test_altered_order_uid_is_unreadable():
@@ -250,7 +277,7 @@ def test_price_improvement_is_unknown_without_a_limit():
 def test_order_filled_twice_uses_each_fill_once():
     order = make_order(partially_fillable=True)
     tx = {"to": SETTLEMENT_CONTRACT, "input": make_input(order, flags=2, executed_amounts=[100, 300])}
-    uid = hash_order(order) + "00" * 24
+    uid = hash_order(order) + UID_END
     first = make_trade(order_uid=uid, sell_amount=100, buy_amount=200)
     second = make_trade(order_uid=uid, sell_amount=300, buy_amount=600)
 
@@ -353,6 +380,22 @@ def test_bad_trade_with_an_api_order_fails():
     check = check_one(trade._replace(buy_amount=1), tx, lambda order_uid: record)
     assert (check.status, check.problems) == ("failed", WORSE_THAN_LIMIT)
     assert check.improvement_bps is None
+
+
+@pytest.mark.parametrize("field", ["sell_token", "buy_token"])
+def test_wrong_token_with_an_api_order_fails(field):
+    trade, tx, record = load_api_example()
+    altered = trade._replace(**{field: SETTLEMENT_CONTRACT})
+    check = check_one(altered, tx, lambda order_uid: record)
+    assert (check.status, check.problems) == ("failed", WRONG_TOKENS)
+
+
+@pytest.mark.parametrize("alter, problem", WRONG_UID_ENDS, ids=["owner", "expiry"])
+def test_wrong_owner_or_expiry_with_an_api_order_fails(alter, problem):
+    trade, tx, record = load_api_example()
+    altered = trade._replace(order_uid=alter(trade.order_uid))
+    check = check_one(altered, tx, lambda order_uid: record)
+    assert (check.status, check.problems) == ("failed", problem)
 
 
 @pytest.mark.parametrize(

@@ -10,6 +10,7 @@ CREATE TABLE trades (
     sell_amount  NUMERIC(78,0) NOT NULL,
     buy_amount   NUMERIC(78,0) NOT NULL,
     fee_amount   NUMERIC(78,0) NOT NULL,
+    owner        TEXT          NOT NULL,  -- who signed the order, from the Trade event
     PRIMARY KEY (block_number, log_index)
 );
 

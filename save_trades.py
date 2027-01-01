@@ -16,9 +16,9 @@ CHUNK_SIZE = 1000
 INSERT_TRADE = """
 INSERT INTO trades (
     block_number, log_index, tx_hash, order_uid, sell_token, buy_token,
-    sell_amount, buy_amount, fee_amount
+    sell_amount, buy_amount, fee_amount, owner
 )
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (block_number, log_index) DO NOTHING
 """
 

@@ -48,7 +48,7 @@ Checks
 
 For each trade, the checks ask:
 
-1. **Is this the real order?** Its hash must match the order ID.
+1. **Is this the real order?** Its hash, owner and expiry must match the order ID.
 2. **Are the tokens right?**
 3. **Was the price at least as good as the signed limit?**
 4. **Are the amounts right?** They are recalculated from the settlement prices. For `limit_ok` trades, only the trade size and fee are checked.
@@ -124,7 +124,7 @@ The first run saves the last 50 finalized blocks. Later runs continue from there
 <details>
 <summary>Run it every 6 hours, and fix common problems</summary>
 
-This makes Windows run everything every 6 hours while you are logged in. It writes to `daily.log`, and opens that log if a step fails or a trade is `failed`.
+This makes Windows run everything every 6 hours while you are logged in. It writes to `daily.log`, and opens that log if a step fails, or if any trade is `failed` or `unreadable`. Unreadable trades are tried again on every run.
 
 ```powershell
 powershell -ExecutionPolicy RemoteSigned -File install_task.ps1
@@ -135,6 +135,7 @@ To remove it: `Unregister-ScheduledTask "CoW settlement checker"`
 | Message | What to do |
 |---|---|
 | `Could not connect to Postgres` | Start Ubuntu (step 1). |
+| `Postgres did not answer` | Ubuntu may be frozen, often because the PC is low on memory. Run `wsl --shutdown`. If that hangs, restart the PC. |
 | `Archive requests require a personal token` | You are too far behind for the default RPC. Set `RPC_URL=https://rpc.mevblocker.io` in `.env`, run `save_trades.py`, then change it back. |
 | Changing `RPC_URL` has no effect | Run `Remove-Item Env:RPC_URL`, then try again. |
 | `Read timed out` | Run the same script again. It continues where it stopped. |

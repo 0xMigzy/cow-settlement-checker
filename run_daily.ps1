@@ -10,12 +10,21 @@ function Write-Log($text) {
     Add-Content $log "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $text"
 }
 
+function Test-Postgres {
+    # Asks Postgres once if it is ready. Ubuntu can freeze and never answer, so give up
+    # after 20 seconds.
+    $check = Start-Process wsl -ArgumentList "-d Ubuntu -- pg_isready -q" -WindowStyle Hidden -PassThru
+    $null = $check.Handle  # without this, PowerShell 5.1 doesn't keep the exit code
+    if ($check.WaitForExit(20000)) { return $check.ExitCode -eq 0 }
+    Stop-Process -Id $check.Id -ErrorAction SilentlyContinue
+    return $false
+}
+
 function Wait-Postgres {
-    # Returns $true as soon as Postgres answers, or $false after 2 minutes.
+    # Returns $true as soon as Postgres answers, or $false after about 2 minutes.
     $deadline = (Get-Date).AddMinutes(2)
     while ((Get-Date) -lt $deadline) {
-        wsl -d Ubuntu -- pg_isready -q
-        if ($LASTEXITCODE -eq 0) { return $true }
+        if (Test-Postgres) { return $true }
         Start-Sleep -Seconds 2
     }
     return $false
@@ -28,7 +37,7 @@ function Invoke-Python($file) {
         Write-Log "Running $file (try $try of 3)"
         cmd /c ".venv\Scripts\python $file >> $log 2>&1"
         if ($LASTEXITCODE -eq 0) { return }
-        if ($LASTEXITCODE -eq 2) { break }  # a trade failed its checks: retrying won't help
+        if ($LASTEXITCODE -eq 2) { break }  # a trade is failed or unreadable: look at the log
         if ($try -lt 3) { Start-Sleep -Seconds 60 }
     }
     Write-Log "PROBLEM: $file ended with code $LASTEXITCODE"
@@ -44,7 +53,7 @@ try {
         Invoke-Python "save_trades.py"
         Invoke-Python "check_trades.py"
     } else {
-        Write-Log "PROBLEM: Postgres did not start within 2 minutes"
+        Write-Log "PROBLEM: Postgres did not answer. Ubuntu may be frozen: try restarting the PC"
         $problem = $true
     }
 } catch {

@@ -12,7 +12,8 @@
         "buy_token": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
         "sell_amount": 11000760000,
         "buy_amount": 11000739722,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0xF625245E8cB08B114Df760dd007e667a67C749DF"
       }
     ]
   },
@@ -29,7 +30,8 @@
         "buy_token": "0x525A8F6F3Ba4752868cde25164382BfbaE3990e1",
         "sell_amount": 38158353,
         "buy_amount": 2325000000,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0x01B590B256dCb6300fe43FA2c629Dd9fD2838eD4"
       }
     ]
   },
@@ -46,7 +48,8 @@
         "buy_token": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
         "sell_amount": 2716631186282800574,
         "buy_amount": 1668380605201765,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0x9008D19f58AAbD9eD0D60971565AA8510560ab41"
       }
     ]
   },
@@ -63,7 +66,8 @@
         "buy_token": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
         "sell_amount": 205738530704225710,
         "buy_amount": 257550574589573430,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0x33932634e4DE5C973D998716418c9538A910A05f"
       }
     ]
   },
@@ -80,7 +84,8 @@
         "buy_token": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
         "sell_amount": 501960043912,
         "buy_amount": 73437264788,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0x458E1ddfaB6220B0BE3359ce5F6D4d167Cd11E43"
       },
       {
         "block_number": 26746128,
@@ -91,7 +96,8 @@
         "buy_token": "0x77E06c9eCCf2E797fd462A92B6D7642EF85b0A44",
         "sell_amount": 73471047098,
         "buy_amount": 500781175342,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0xAa3FC3De2A8A8b732ec61216d1BE30784FB9a233"
       }
     ]
   },
@@ -108,7 +114,8 @@
         "buy_token": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
         "sell_amount": 15540666,
         "buy_amount": 15412599,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0x40c15967C2367f1910cbb80e261d0d5eC31e3430"
       }
     ]
   },
@@ -125,7 +132,8 @@
         "buy_token": "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984",
         "sell_amount": 4715700000,
         "buy_amount": 994932060239038832967,
-        "fee_amount": 0
+        "fee_amount": 0,
+        "owner": "0x4504dB1ca6659fa04b5BC9C96deEe4691c58f034"
       }
     ],
     "api_record": {
