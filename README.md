@@ -4,34 +4,56 @@ This Python tool saves real CoW Protocol trades from Ethereum into PostgreSQL an
 
 ## Results
 
-| Result | Trades | Share | Meaning |
+| Result | Before | Now | Meaning |
 |---|---:|---:|---|
-| `ok` | 9,846 | 94.0% | Passed every check |
-| `limit_ok` | 629 | 6.0% | Passed, but the exact amounts could not be recalculated |
-| `failed` | 0 | 0% | Broke at least one check |
-| `unreadable` | 0 | 0% | Signed order not found, so not checked |
-| **Total** | **10,475** | | |
+| `ok` | 9,846 | 10,475 | Passed every check |
+| `limit_ok` | 629 | 0 | Passed, but the exact amounts could not be recalculated |
+| `failed` | 0 | 0 | Broke at least one check |
+| `unreadable` | 0 | 0 | Signed order not found, so not checked |
+| **Total** | **10,475** | **10,475** | |
 
 - **Trades from:** 30 December 2026, 18:40 UTC to 31 December 2026, 14:33 UTC (blocks 26744961 to 26750885)
-- **Last run:** 31 December 2026, 14:50 UTC
+- **Last run:** 1 January 2027, 04:18 UTC
+- **Before and Now** are the same trades. "Before" is the first version of this tool. The next section explains what changed.
 
 ## What `limit_ok` means
 
 A full check needs two things: the order the owner signed, and the prices the settlement used. Both are normally in the transaction's input data.
 
-For these 629 trades, the normal `settle()` call is not in that data. The tool gets the order from CoW's API instead. It does not trust the API: the order's hash must match the order ID recorded on Ethereum.
+If the tool can't find them there, it gets the order from CoW's API instead. It does not trust the API: the order's hash must match the order ID recorded on Ethereum.
 
-The API order does not include the settlement prices. So the tool can confirm the tokens, the signed limit price and the size of the trade, but it cannot recalculate the exact amounts.
+The API order does not include the settlement prices. So the tool can confirm the tokens, the signed limit price and the size of the trade, but it cannot recalculate the exact amounts. That result is `limit_ok`.
 
-**What we know**
+**Before: 629 trades were `limit_ok`**
 
-- All 629 went through one of three other contracts, and none has the normal call in its input data.
-- For 74 of them, we used outside tracing services to see the calls made while the transaction ran. Each one made a normal `settle()` call, and each trade passed the full check. This was a one-off test and is not part of this code.
+The first version looked for the 4-byte ID of the `settle()` function in the input data. These 629 trades went through three other contracts, and that ID is not in their input.
 
-**What we don't know**
+**What we assumed**
 
-- We have not looked inside the other 555.
-- We don't know why these contracts send their data this way.
+The input still holds `settle()`'s four arguments, only without the function ID. Arguments sent on their own begin with the number 128, so the tool could search for that number instead.
+
+**What we found**
+
+That theory explained one contract only.
+
+| Contract called | Trades | Where the arguments are |
+|---|---:|---|
+| `0xE41698520E4817B55C1841859a36847d50F0c82F` | 200 | Inside the input, beginning with the number 128. This is the first theory. |
+| `0x4F00ac7E6eb4492594504cBb5f397449c85A9eFE` | 379 | At byte 4, straight after the contract's own function ID |
+| `0xA9D635EF85bc37EB9Ff9d6165481eA230ed32392` | 50 | At byte 4, in the same way |
+
+The other two contracts call a function of their own. Its first four arguments are `settle()`'s four, and more arguments follow. Those extra arguments move the data further along, so the first number is 192, 224 or 544 and not 128.
+
+The tool now looks in both places. All 629 trades pass the full check: the order's hash matches the order ID, and the recalculated amounts equal the amounts in the `Trade` event.
+
+A wrong guess about where the arguments are can't give a false `ok`. Whatever the tool reads must hash to the order ID, which is on Ethereum.
+
+**What we still don't know**
+
+- Why these contracts send the data without the `settle()` function ID.
+- What the extra arguments of the other two contracts mean. The tool ignores them.
+- Whether each contract passes exactly these arguments on to `settle()`. The tool reads a transaction's input, not the calls made while it runs. The matching hash and amounts are strong evidence, but not proof. Earlier, for 74 of these trades, outside tracing services showed a normal `settle()` call inside the transaction. That was a one-off test and is not part of this code.
+- Whether other contracts arrange the data in a way the tool has not seen. Their trades would be `limit_ok`.
 
 ## How it works
 
@@ -143,12 +165,34 @@ To remove it: `Unregister-ScheduledTask "CoW settlement checker"`
 
 </details>
 
+## dbt models
+
+The `dbt/` folder holds a small [dbt](https://www.getdbt.com/) project. It reads the two tables and builds summary tables in a separate `analytics` schema. It does not change `trades` or `trade_checks`.
+
+- `fct_trades`: each trade with its check result.
+- `contract_summary`: the trades and results for each contract called.
+- `pair_summary`: how far above the signed limit each token pair was filled.
+- `repeat_fills`: every fill of an order that was filled more than once.
+
+dbt gets its own virtual environment, so its packages can't clash with the checker's. Start Ubuntu first, and use the password of the `cow` login.
+
+```powershell
+py -m venv .venv-dbt
+.venv-dbt\Scripts\python -m pip install dbt-core==1.12.8 dbt-postgres==1.11.0
+$env:COW_DB_PASSWORD = "your password"
+cd dbt
+..\.venv-dbt\Scripts\dbt build --profiles-dir .
+```
+
+This builds 6 models and runs 16 tests. One test, `every_trade_is_checked`, only warns, because new trades can be saved before they are checked. There is more in `dbt/README.md`.
+
 ## Limits
 
 - **Zero failures is expected.** The settlement contract already enforces limit prices. This is an independent check that the result holds, not a search for a known fault.
 - **It is a small sample:** about 20 hours of trades.
-- **`limit_ok` is a weaker check.** If the owner received slightly less than they should have, but still more than their minimum, it would not be noticed.
-- **It relies on the contract for some rules.** It does not check signatures, expiry times, who received the tokens, or whether an order was overfilled across several transactions.
+- **`limit_ok` can come back.** No saved trade is `limit_ok` now, down from 629. But a contract that arranges its data in a new way would be `limit_ok` again. That is a weaker check: if the owner received slightly less than they should have, but still more than their minimum, it would not be noticed.
+- **It reads each transaction's input, not the calls made inside it.** 3,185 of the 10,475 trades went through another contract first. The tool takes the `settle()` arguments it finds in the input to be the ones the settlement contract received.
+- **It relies on the contract for some rules.** It does not check signatures, whether an order had expired, who received the tokens, or whether an order was overfilled across several transactions.
 - **It does not judge the market price.** It compares each trade only with the owner's own limit.
 - **It trusts a public Ethereum node** to report trades correctly.
 
