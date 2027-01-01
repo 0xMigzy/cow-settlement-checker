@@ -11,7 +11,7 @@ import check_trades
 from check_trades import (
     API_MAX_ATTEMPTS,
     NO_ADDRESS,
-    SETTLE_ID,
+    SETTLE_ARGS_START,
     SETTLE_TYPES,
     Order,
     check_transaction,
@@ -35,6 +35,8 @@ WRONG_TOKENS = "tokens differ from the signed order"
 WORSE_THAN_LIMIT = "worse than the signed limit price"
 WRONG_AMOUNTS = "amounts don't match the clearing prices"
 WRONG_FILL = "filled amount or fee doesn't fit the signed order"
+
+SETTLE_ID = bytes.fromhex("13d79a0b")  # the function ID of settle(), as in the real examples
 
 TOKEN_A = "0x" + "aa" * 20
 TOKEN_B = "0x" + "bb" * 20
@@ -68,8 +70,12 @@ def check_one(trade, tx, fetch_record=unknown_to_api):
 
 
 def load_api_example():
-    """Return a real trade whose order isn't in its transaction, and the API's record of it."""
+    """Return a real trade, its transaction with the input removed, and the API's record.
+
+    Without the input, the order can only come from the API.
+    """
     [trade], tx = load_example("not_in_transaction")
+    tx["input"] = b""
     return trade, tx, dict(EXAMPLES["not_in_transaction"]["api_record"])
 
 
@@ -113,7 +119,7 @@ def make_trade(**changes):
 
 
 def make_input(order, flags, executed_amounts):
-    """Build settle() input that fills the same order once per executed amount."""
+    """Build a settle() call that fills the same order once per executed amount."""
     trades = [
         (0, 1, order.receiver, order.sell_amount, order.buy_amount, order.valid_to)
         + (order.app_data, order.fee_amount, flags, executed, b"")
@@ -127,7 +133,19 @@ def make_input(order, flags, executed_amounts):
 # 1. Real trades get the right result
 
 
-@pytest.mark.parametrize("name", ORDER_KINDS + ["two_trades", "through_another_contract"])
+# "not_in_transaction" has the settle() arguments inside its input, without the function ID.
+# The "own_function" ones carry them as the first four arguments of another function.
+REAL_EXAMPLES = ORDER_KINDS + [
+    "two_trades",
+    "through_another_contract",
+    "not_in_transaction",
+    "own_function_fead694d",
+    "own_function_c88a0556",
+    "own_function_135a2161",
+]
+
+
+@pytest.mark.parametrize("name", REAL_EXAMPLES)
 def test_real_trades_are_ok(name):
     trades, tx = load_example(name)
     checks = check_transaction(trades, tx, api_not_needed)
@@ -309,8 +327,14 @@ def test_flags_are_unpacked(flags, expected):
 
 @pytest.mark.parametrize(
     "tx_input",
-    [b"", b"\x01\x02\x03\x04", SETTLE_ID, SETTLE_ID + b"\xff" * 400],
-    ids=["empty", "other call", "settle ID only", "settle ID then junk"],
+    [
+        b"",
+        b"\x01\x02\x03\x04",
+        SETTLE_ID + b"\xff" * 400,
+        SETTLE_ARGS_START,
+        SETTLE_ARGS_START + b"\xff" * 400,
+    ],
+    ids=["empty", "other call", "settle ID then junk", "start only", "start then junk"],
 )
 def test_bad_input_is_unreadable(tx_input):
     [trade], tx = load_example("sell")
@@ -325,8 +349,34 @@ def test_cut_off_input_is_unreadable():
 
 def test_real_call_is_found_after_a_chance_match():
     [trade], tx = load_example("sell")
-    tx["input"] = SETTLE_ID + b"\xff" * 400 + tx["input"]
+    tx["input"] = SETTLE_ARGS_START + b"\xff" * 400 + tx["input"]
     assert check_one(trade, tx).status == "ok"
+
+
+@pytest.mark.parametrize(
+    "prices, sell, buy",
+    [([2, 1], 2, 1), ([2, 1], 0, 2), ([2], 0, 1)],
+    ids=["no such sell token", "no such buy token", "no such price"],
+)
+def test_trade_with_a_token_index_out_of_range_is_skipped(prices, sell, buy):
+    # Sells token 0 for token 0, so it is in range in all three cases.
+    in_range = (0, 0, OWNER, 1000, 2000, VALID_TO, bytes(32), 0, 0, 0, b"")
+    out_of_range = (sell, buy) + in_range[2:]
+    trades = [out_of_range, in_range]
+    arguments = encode(SETTLE_TYPES, [[TOKEN_A, TOKEN_B], prices, trades, [[], [], []]])
+    orders = read_orders(SETTLE_ID + arguments)
+    # The trade out of range is left out, and the one after it is still read.
+    assert [order.sell_token for [order] in orders.values()] == [TOKEN_A]
+
+
+def test_length_too_big_to_read_is_skipped():
+    trade = (0, 1, OWNER, 1000, 2000, VALID_TO, bytes(32), 0, 0, 0, b"\x07")
+    data = SETTLE_ID + encode(SETTLE_TYPES, [[TOKEN_A, TOKEN_B], [2, 1], [trade], [[], [], []]])
+    # The signature b"\x07" is stored as its length, 1, then the byte itself.
+    length, too_big = (1).to_bytes(32, "big"), (2**255).to_bytes(32, "big")
+    assert data.count(length + b"\x07") == 1
+    assert len(read_orders(data)) == 1
+    assert read_orders(data.replace(length + b"\x07", too_big + b"\x07")) == {}
 
 
 # 7. Orders from CoW's API

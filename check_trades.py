@@ -50,8 +50,10 @@ SETTLE_TYPES = [
     "(uint256,uint256,address,uint256,uint256,uint32,bytes32,uint256,uint256,uint256,bytes)[]",
     "(address,uint256,bytes)[][3]",
 ]
-# A function call starts with the first 4 bytes of its signature's hash.
-SETTLE_ID = bytes(Web3.keccak(text=f"settle({','.join(SETTLE_TYPES)})")[:4])
+# Each of the four is stored further on in the data, so the arguments begin with four
+# 32-byte numbers saying where. With no other arguments, the first says 128 (0x80):
+# right after those four.
+SETTLE_ARGS_START = (0x80).to_bytes(32, "big")
 
 
 def hash_text(text):
@@ -143,20 +145,27 @@ def hash_order(order):
 
 
 def read_orders(tx_input):
-    """Return {order hash: [orders]} for every settle() call found in a transaction's input.
+    """Return {order hash: [orders]} for all settle() arguments found in a transaction's input.
 
-    Some settlements go through another contract, which carries the settle() call inside
-    its own input, so we look for it anywhere and not only at the start.
+    An input is a 4-byte function ID, then that function's arguments. Some settlements go
+    through another contract, which carries settle()'s four arguments in one of two ways:
+    - as the first four arguments of its own function, so they start at byte 4;
+    - somewhere inside its input, where they start with the number 128 (0x80).
+    A direct settle() call fits both. So we try byte 4, then every later place that says 128.
     """
     orders = defaultdict(list)
-    position = tx_input.find(SETTLE_ID)
+    position = 4
     while position != -1:
         try:
-            tokens, prices, trades, _ = decode(SETTLE_TYPES, tx_input[position + 4 :], strict=False)
-        except DecodingError:
-            trades = []  # these 4 bytes were there by chance, not a settle() call
+            tokens, prices, trades, _ = decode(SETTLE_TYPES, tx_input[position:], strict=False)
+        except (DecodingError, OverflowError):
+            # Not settle() arguments: another function's, or 32 bytes that said 128 by chance.
+            # OverflowError means a length too big to read.
+            trades = []
         for trade in trades:
             sell, buy, receiver, sell_amount, buy_amount, valid_to, app_data, fee, flags, filled, _ = trade
+            if max(sell, buy) >= min(len(tokens), len(prices)):
+                continue  # no such token or price, so these weren't real arguments
             # flags packs the yes/no options into the bits of one number.
             order = Order(
                 sell_token=tokens[sell],
@@ -176,7 +185,7 @@ def read_orders(tx_input):
                 buy_price=prices[buy],
             )
             orders[hash_order(order)].append(order)
-        position = tx_input.find(SETTLE_ID, position + 1)
+        position = tx_input.find(SETTLE_ARGS_START, position + 1)
     return orders
 
 
