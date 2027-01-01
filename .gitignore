@@ -1,4 +1,5 @@
 .venv/
+.venv-dbt/
 .env
 __pycache__/
 daily.log

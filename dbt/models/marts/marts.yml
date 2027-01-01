@@ -1,0 +1,20 @@
+version: 2
+
+models:
+  - name: fct_trades
+    columns:
+      - name: trade_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              name: every_trade_is_checked
+              arguments:
+                values: [ok, limit_ok, failed, unreadable]
+              config:
+                severity: warn
+
+  - name: contract_summary
+    columns:
+      - name: called_contract
+        data_tests: [unique, not_null]

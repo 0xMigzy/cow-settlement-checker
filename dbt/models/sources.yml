@@ -1,0 +1,11 @@
+version: 2
+
+sources:
+  - name: checker
+    description: Tables written by save_trades.py and check_trades.py.
+    schema: public
+    tables:
+      - name: trades
+        description: One row per CoW Protocol Trade event.
+      - name: trade_checks
+        description: One row per checked trade.

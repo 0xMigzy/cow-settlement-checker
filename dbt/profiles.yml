@@ -1,0 +1,13 @@
+# The password comes from an environment variable, so this file is safe to commit.
+cow_checker:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: localhost
+      port: "{{ env_var('COW_DB_PORT', '5432') | int }}"
+      user: cow
+      password: "{{ env_var('COW_DB_PASSWORD') }}"
+      dbname: cow_checker
+      schema: analytics
+      threads: 4

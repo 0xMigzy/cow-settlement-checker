@@ -1,0 +1,12 @@
+name: cow_checker
+version: "1.0"
+profile: cow_checker
+model-paths: ["models"]
+test-paths: ["tests"]
+
+models:
+  cow_checker:
+    staging:
+      +materialized: view
+    marts:
+      +materialized: table
